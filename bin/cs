@@ -145,6 +145,7 @@ cs() {
     local dir; dir="$(command cs new "${@:2}")" || return
     [[ -n "$dir" ]] || return
     cd "$dir" || return
+    printf '\e]7;file://%s%s\e\\' "${HOST:-}" "$dir"
     local agent; agent="$(command cs config-get agent)"
     "${agent:-claude}"
   else
