@@ -1,0 +1,7 @@
+{
+  "branch_prefix": "",
+  "pending_prefix": "wip/",
+  "worktree_dir": "~/.worktrees",
+  "base_branch": "master",
+  "agent": "claude"
+}

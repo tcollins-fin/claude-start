@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# cs — "claude start": create a git worktree, name it (deferred, via Claude), launch an agent.
+set -uo pipefail
+
+# Resolve real script location even when invoked through a symlink on PATH.
+SOURCE="${BASH_SOURCE[0]}"
+while [ -h "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+CS_CONFIG="${CS_CONFIG:-$HOME/.config/claude-start/config.json}"
+
+die() { echo "cs: $*" >&2; exit 1; }
+
+ensure_git_repo() {
+  git rev-parse --git-dir >/dev/null 2>&1 || die "not in a git repository"
+}
+
+# cfg <key> <default> — config.json value, overridable by CS_<KEY> env var.
+cfg() {
+  local key="$1" def="${2:-}" val="" envvar envval
+  envvar="CS_$(printf '%s' "$key" | tr '[:lower:]' '[:upper:]')"
+  envval="${!envvar:-}"
+  if [[ -n "$envval" ]]; then echo "$envval"; return; fi
+  if [[ -f "$CS_CONFIG" ]] && command -v jq >/dev/null 2>&1; then
+    val="$(jq -r --arg k "$key" '.[$k] // empty' "$CS_CONFIG" 2>/dev/null || true)"
+  fi
+  [[ -n "$val" ]] && { echo "$val"; return; }
+  echo "$def"
+}
+
+expand_tilde() { echo "${1/#\~/$HOME}"; }
+
+random_slug() {
+  local a=(quick calm bold warm cool keen fair vast soft pure wild free deep slim rare flat dark pale)
+  local b=(fox owl elk jay wren hawk lark finch crane heron ibis teal dove swift kite robin egret)
+  echo "${a[RANDOM % ${#a[@]}]}-${b[RANDOM % ${#b[@]}]}"
+}
+
+cmd_new() {
+  ensure_git_repo
+  local slug="${1:-}" prefix pending base wtdir branch dirname wt_path
+  prefix="$(cfg branch_prefix "")"
+  pending="$(cfg pending_prefix "wip/")"
+  base="$(cfg base_branch "master")"
+  wtdir="$(expand_tilde "$(cfg worktree_dir "$HOME/.worktrees")")"
+
+  if [[ -n "$slug" ]]; then
+    branch="${prefix}${slug}"
+  else
+    branch="${pending}$(random_slug)"
+  fi
+
+  git fetch -q origin "$base" 2>/dev/null || echo "cs: warning: could not fetch origin/$base (offline?)" >&2
+
+  dirname="${branch//\//-}"
+  wt_path="$wtdir/$dirname"
+  [[ -e "$wt_path" ]] && die "worktree path already exists: $wt_path"
+  mkdir -p "$wtdir"
+
+  echo "cs: creating worktree $branch -> $wt_path" >&2
+  git worktree add "$wt_path" -b "$branch" "origin/$base" >&2 \
+    || die "git worktree add failed"
+
+  # The only stdout: the shell shim reads this to cd into the worktree.
+  echo "$wt_path"
+}
+
+cmd_name() {
+  ensure_git_repo
+  local prefix pending base cur diff prompt raw slug new candidate n upstream
+  prefix="$(cfg branch_prefix "")"
+  pending="$(cfg pending_prefix "wip/")"
+  base="$(cfg base_branch "master")"
+
+  cur="$(git rev-parse --abbrev-ref HEAD)"
+  [[ "$cur" == "$pending"* ]] \
+    || { echo "cs: '$cur' is not a pending ('$pending'*) branch — nothing to name" >&2; exit 0; }
+
+  diff="$( { git diff --staged; git diff; } 2>/dev/null | head -c 20000 )"
+  [[ -n "$diff" ]] || diff="$(git diff "origin/$base"...HEAD 2>/dev/null | head -c 20000)"
+  [[ -n "$diff" ]] || { echo "cs: no changes to name from — stage or commit something first" >&2; exit 0; }
+
+  command -v claude >/dev/null 2>&1 || die "claude not found on PATH"
+
+  prompt="Read this git diff and produce a concise git branch name.
+Output ONLY a kebab-case slug of 2-4 words. No prefix, no quotes, no explanation, no trailing punctuation.
+
+$diff"
+
+  raw="$(claude -p "$prompt" --dangerously-skip-permissions 2>/dev/null || true)"
+  slug="$(printf '%s' "$raw" | head -n1 \
+    | tr '[:upper:]' '[:lower:]' \
+    | tr -cs 'a-z0-9' '-' \
+    | sed 's/^-//; s/-$//' \
+    | cut -d- -f1-4)"
+  [[ -n "$slug" ]] || die "could not derive a name from Claude output"
+
+  new="${prefix}${slug}"
+  candidate="$new"; n=2
+  while git show-ref --verify --quiet "refs/heads/$candidate"; do
+    candidate="${new}-${n}"; n=$((n + 1))
+  done
+  new="$candidate"
+
+  git branch -m "$cur" "$new" || die "git branch -m failed"
+  echo "cs: renamed $cur -> $new" >&2
+
+  upstream="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$new" 2>/dev/null || true)"
+  if [[ -n "$upstream" ]]; then
+    echo "cs: note: branch was already pushed as '$cur'. To fix the remote:" >&2
+    echo "     git push origin :$cur && git push -u origin $new" >&2
+  fi
+}
+
+cmd_config_get() { cfg "${1:?key required}" ""; }
+
+cmd_setup() {
+  local cfgdir zshrc settings hook tmp missing=()
+  for d in git jq claude; do command -v "$d" >/dev/null 2>&1 || missing+=("$d"); done
+  [[ ${#missing[@]} -gt 0 ]] && echo "cs: warning: missing on PATH: ${missing[*]}" >&2
+
+  cfgdir="$HOME/.config/claude-start"
+  mkdir -p "$cfgdir"
+  if [[ ! -f "$cfgdir/config.json" ]]; then
+    cp "$REPO_ROOT/config.example.json" "$cfgdir/config.json"
+    echo "cs: wrote $cfgdir/config.json — set \"branch_prefix\" (e.g. \"tom.collins/\")" >&2
+  fi
+
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$SCRIPT_DIR/cs" "$HOME/.local/bin/cs"
+  echo "cs: linked $HOME/.local/bin/cs" >&2
+
+  zshrc="$HOME/.zshrc"
+  if ! grep -q 'claude-start (cs)' "$zshrc" 2>/dev/null; then
+    cat >> "$zshrc" <<'EOF'
+
+# >>> claude-start (cs) >>>
+cs() {
+  if [[ "$1" == "new" ]]; then
+    local dir; dir="$(command cs new "${@:2}")" || return
+    [[ -n "$dir" ]] || return
+    cd "$dir" || return
+    local agent; agent="$(command cs config-get agent)"
+    "${agent:-claude}"
+  else
+    command cs "$@"
+  fi
+}
+# <<< claude-start (cs) <<<
+EOF
+    echo "cs: added shell shim to $zshrc (run: source $zshrc)" >&2
+  fi
+
+  hook="$REPO_ROOT/hooks/pretooluse-cs-name.sh"
+  chmod +x "$hook"
+  settings="$HOME/.claude/settings.json"
+  mkdir -p "$HOME/.claude"
+  [[ -f "$settings" ]] || echo '{}' > "$settings"
+  if ! jq -e --arg h "$hook" \
+      '.hooks.PreToolUse[]?.hooks[]? | select(.command == $h)' "$settings" >/dev/null 2>&1; then
+    tmp="$(mktemp)"
+    jq --arg h "$hook" '
+      .hooks = (.hooks // {}) |
+      .hooks.PreToolUse = ((.hooks.PreToolUse // []) +
+        [{matcher: "Bash", hooks: [{type: "command", command: $h}]}])
+    ' "$settings" > "$tmp" && mv "$tmp" "$settings"
+    echo "cs: registered PreToolUse hook in $settings" >&2
+  fi
+  echo "cs: setup complete. Restart your shell or 'source ~/.zshrc'." >&2
+}
+
+usage() {
+  cat >&2 <<'EOF'
+cs — claude start: worktree + deferred Claude naming
+
+Usage:
+  cs new [slug]     Create a worktree off origin/<base>, cd in, launch the agent.
+                    slug  -> branch <branch_prefix><slug>
+                    none  -> temp branch <pending_prefix><random>
+  cs name           If on a <pending_prefix>* branch, have Claude name it from the diff.
+  cs setup          Install shell shim, PreToolUse hook, and config.
+  cs config-get KEY  Print a resolved config value (used internally by the shim).
+  cs help           This message.
+
+Config: ~/.config/claude-start/config.json (env CS_<KEY> overrides).
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    new) cmd_new "$@" ;;
+    name) cmd_name "$@" ;;
+    setup) cmd_setup "$@" ;;
+    config-get) cmd_config_get "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "cs: unknown command '$cmd'" >&2; usage; exit 1 ;;
+  esac
+}
+
+main "$@"
