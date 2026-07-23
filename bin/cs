@@ -128,6 +128,100 @@ $diff"
 
 cmd_config_get() { cfg "${1:?key required}" ""; }
 
+# Print the worktree path matching <target> (dir name, slug, or branch), or fail.
+resolve_worktree() {
+  local target="$1" wtdir d branch cand
+  wtdir="$(expand_tilde "$(cfg worktree_dir "$HOME/.worktrees")")"
+  for cand in "$wtdir/$target" "$wtdir/${target//\//-}"; do
+    [[ -d "$cand" ]] && { echo "$cand"; return 0; }
+  done
+  for d in "$wtdir"/*/; do
+    [[ -d "$d" ]] || continue
+    branch="$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    [[ "$branch" == "$target" ]] && { echo "${d%/}"; return 0; }
+  done
+  return 1
+}
+
+cmd_list() {
+  local wtdir d branch state found=0
+  wtdir="$(expand_tilde "$(cfg worktree_dir "$HOME/.worktrees")")"
+  [[ -d "$wtdir" ]] || { echo "cs: no worktrees ($wtdir does not exist)" >&2; return 0; }
+  for d in "$wtdir"/*/; do
+    [[ -d "$d" ]] || continue
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || continue
+    found=1
+    branch="$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    [[ -n "$(git -C "$d" status --porcelain 2>/dev/null)" ]] && state="dirty" || state="clean"
+    printf '%-42s %-6s %s\n' "$branch" "$state" "${d%/}"
+  done
+  [[ "$found" == 1 ]] || echo "cs: no worktrees under $wtdir" >&2
+}
+
+cmd_rm() {
+  local force=0 target="" a wtdir path main branch base rmflag=""
+  for a in "$@"; do
+    case "$a" in
+      -f|--force) force=1 ;;
+      *) target="$a" ;;
+    esac
+  done
+  wtdir="$(expand_tilde "$(cfg worktree_dir "$HOME/.worktrees")")"
+
+  if [[ -z "$target" ]]; then
+    path="$PWD"
+  else
+    path="$(resolve_worktree "$target")" || die "no worktree matching '$target'"
+  fi
+  path="$(cd "$path" 2>/dev/null && pwd)" || die "not a directory: $path"
+  case "$path/" in "$wtdir"/*) : ;; *) die "refusing: '$path' is not under $wtdir" ;; esac
+  git -C "$path" rev-parse --git-dir >/dev/null 2>&1 || die "not a git worktree: $path"
+
+  main="$(cd "$(dirname "$(git -C "$path" rev-parse --git-common-dir)")" && pwd)"
+  branch="$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+
+  if [[ "$force" != 1 && -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]]; then
+    die "'$branch' has uncommitted changes — commit/stash or use --force"
+  fi
+
+  [[ "$force" == 1 ]] && rmflag="--force"
+  git -C "$main" worktree remove $rmflag "$path" || die "git worktree remove failed"
+  echo "cs: removed worktree $path" >&2
+
+  base="$(cfg base_branch "master")"
+  if [[ -n "$branch" && "$branch" != "$base" && "$branch" != "HEAD" ]]; then
+    git -C "$main" branch -D "$branch" >/dev/null 2>&1 && echo "cs: deleted branch $branch" >&2
+  fi
+}
+
+cmd_clean() {
+  local do_it=0 a wtdir base d branch candidates=() c
+  for a in "$@"; do case "$a" in --yes|-y|--force) do_it=1 ;; esac; done
+  wtdir="$(expand_tilde "$(cfg worktree_dir "$HOME/.worktrees")")"
+  base="$(cfg base_branch "master")"
+  [[ -d "$wtdir" ]] || { echo "cs: nothing to clean" >&2; return 0; }
+
+  for d in "$wtdir"/*/; do
+    [[ -d "$d" ]] || continue
+    git -C "$d" rev-parse --git-dir >/dev/null 2>&1 || continue
+    [[ -n "$(git -C "$d" status --porcelain 2>/dev/null)" ]] && continue
+    branch="$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    [[ "$branch" == "$base" || "$branch" == "HEAD" ]] && continue
+    if git -C "$d" merge-base --is-ancestor HEAD "origin/$base" 2>/dev/null; then
+      candidates+=("$branch")
+    fi
+  done
+
+  [[ ${#candidates[@]} -gt 0 ]] || { echo "cs: no merged, clean worktrees to remove" >&2; return 0; }
+  echo "cs: merged & clean worktrees:" >&2
+  for c in "${candidates[@]}"; do echo "  $c" >&2; done
+  if [[ "$do_it" != 1 ]]; then
+    echo "cs: re-run 'cs clean --yes' to remove them (squash-merged branches won't show here — use 'cs rm <branch>')" >&2
+    return 0
+  fi
+  for c in "${candidates[@]}"; do cmd_rm "$c"; done
+}
+
 cmd_setup() {
   local cfgdir zshrc settings hook tmp missing=()
   for d in git jq claude; do command -v "$d" >/dev/null 2>&1 || missing+=("$d"); done
@@ -195,6 +289,11 @@ Usage:
   cs name [slug]    Rename a <pending_prefix>* branch to <branch_prefix><slug>.
                     slug given -> used directly (in-session Claude passes its context here).
                     no slug     -> headless Claude derives one from the diff.
+  cs list           List worktrees under worktree_dir with branch + clean/dirty.
+  cs rm [target] [-f]  Remove a worktree (current dir, or by slug/branch) and its
+                    branch. Refuses if dirty unless -f/--force.
+  cs clean [--yes]  Remove worktrees whose branch is merged into origin/<base> and
+                    clean. Dry-run unless --yes.
   cs setup          Install shell shim, PreToolUse hook, and config.
   cs config-get KEY  Print a resolved config value (used internally by the shim).
   cs help           This message.
@@ -208,6 +307,9 @@ main() {
   case "$cmd" in
     new) cmd_new "$@" ;;
     name) cmd_name "$@" ;;
+    list|ls) cmd_list "$@" ;;
+    rm|remove) cmd_rm "$@" ;;
+    clean) cmd_clean "$@" ;;
     setup) cmd_setup "$@" ;;
     config-get) cmd_config_get "$@" ;;
     help|-h|--help) usage ;;

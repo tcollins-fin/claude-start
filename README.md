@@ -30,6 +30,9 @@ branch that isn't pending, so branches you didn't start with `cs` are never touc
 | --- | --- |
 | `cs new [slug]` | Create a worktree off `origin/<base_branch>`, `cd` into it, launch `<agent>`. With `slug` → `<branch_prefix><slug>`; without → `<pending_prefix><random>`. |
 | `cs name [slug]` | Rename a `<pending_prefix>*` branch to `<branch_prefix><slug>`. With `slug` → used directly (how an in-session agent passes its own context); without → a headless Claude derives one from the staged/working diff. No-op on non-pending branches. |
+| `cs list` | List worktrees under `worktree_dir` with branch and clean/dirty state. |
+| `cs rm [target] [--force]` | Remove a worktree (current dir, or by slug/branch) and delete its branch. Refuses on uncommitted changes unless `--force`. |
+| `cs clean [--yes]` | Remove worktrees whose branch is merged into `origin/<base_branch>` and are clean. Dry-run unless `--yes`; squash-merged branches aren't detected — use `cs rm <branch>`. |
 | `cs setup` | Install the shell shim, the PreToolUse hook, and the config file. |
 
 ## Requirements
