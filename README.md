@@ -29,7 +29,7 @@ branch that isn't pending, so branches you didn't start with `cs` are never touc
 | Command | What it does |
 | --- | --- |
 | `cs new [slug]` | Create a worktree off `origin/<base_branch>`, `cd` into it, launch `<agent>`. With `slug` → `<branch_prefix><slug>`; without → `<pending_prefix><random>`. |
-| `cs name` | If the current branch starts with `<pending_prefix>`, ask Claude for a 2–4 word slug from the staged/working diff and `git branch -m` to `<branch_prefix><slug>`. No-op otherwise. |
+| `cs name [slug]` | Rename a `<pending_prefix>*` branch to `<branch_prefix><slug>`. With `slug` → used directly (how an in-session agent passes its own context); without → a headless Claude derives one from the staged/working diff. No-op on non-pending branches. |
 | `cs setup` | Install the shell shim, the PreToolUse hook, and the config file. |
 
 ## Requirements

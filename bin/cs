@@ -41,6 +41,15 @@ random_slug() {
   echo "${a[RANDOM % ${#a[@]}]}-${b[RANDOM % ${#b[@]}]}"
 }
 
+# Normalise any string to a safe kebab-case slug of at most 4 words.
+sanitize_slug() {
+  printf '%s' "$1" \
+    | tr '[:upper:]' '[:lower:]' \
+    | tr -cs 'a-z0-9' '-' \
+    | sed 's/^-//; s/-$//' \
+    | cut -d- -f1-4
+}
+
 cmd_new() {
   ensure_git_repo
   local slug="${1:-}" prefix pending base wtdir branch dirname wt_path
@@ -72,7 +81,7 @@ cmd_new() {
 
 cmd_name() {
   ensure_git_repo
-  local prefix pending base cur diff prompt raw slug new candidate n upstream
+  local given="${1:-}" prefix pending base cur diff prompt raw slug new candidate n upstream
   prefix="$(cfg branch_prefix "")"
   pending="$(cfg pending_prefix "wip/")"
   base="$(cfg base_branch "master")"
@@ -81,24 +90,22 @@ cmd_name() {
   [[ "$cur" == "$pending"* ]] \
     || { echo "cs: '$cur' is not a pending ('$pending'*) branch — nothing to name" >&2; exit 0; }
 
-  diff="$( { git diff --staged; git diff; } 2>/dev/null | head -c 20000 )"
-  [[ -n "$diff" ]] || diff="$(git diff "origin/$base"...HEAD 2>/dev/null | head -c 20000)"
-  [[ -n "$diff" ]] || { echo "cs: no changes to name from — stage or commit something first" >&2; exit 0; }
-
-  command -v claude >/dev/null 2>&1 || die "claude not found on PATH"
-
-  prompt="Read this git diff and produce a concise git branch name.
+  if [[ -n "$given" ]]; then
+    slug="$(sanitize_slug "$given")"
+    [[ -n "$slug" ]] || die "'$given' produced an empty slug"
+  else
+    diff="$( { git diff --staged; git diff; } 2>/dev/null | head -c 20000 )"
+    [[ -n "$diff" ]] || diff="$(git diff "origin/$base"...HEAD 2>/dev/null | head -c 20000)"
+    [[ -n "$diff" ]] || { echo "cs: nothing to name from — pass a slug ('cs name <slug>') or stage a change" >&2; exit 0; }
+    command -v claude >/dev/null 2>&1 || die "claude not found on PATH"
+    prompt="Read this git diff and produce a concise git branch name.
 Output ONLY a kebab-case slug of 2-4 words. No prefix, no quotes, no explanation, no trailing punctuation.
 
 $diff"
-
-  raw="$(claude -p "$prompt" --dangerously-skip-permissions 2>/dev/null || true)"
-  slug="$(printf '%s' "$raw" | head -n1 \
-    | tr '[:upper:]' '[:lower:]' \
-    | tr -cs 'a-z0-9' '-' \
-    | sed 's/^-//; s/-$//' \
-    | cut -d- -f1-4)"
-  [[ -n "$slug" ]] || die "could not derive a name from Claude output"
+    raw="$(claude -p "$prompt" --dangerously-skip-permissions 2>/dev/null || true)"
+    slug="$(sanitize_slug "$(printf '%s' "$raw" | head -n1)")"
+    [[ -n "$slug" ]] || die "could not derive a name from Claude output"
+  fi
 
   new="${prefix}${slug}"
   candidate="$new"; n=2
@@ -183,7 +190,9 @@ Usage:
   cs new [slug]     Create a worktree off origin/<base>, cd in, launch the agent.
                     slug  -> branch <branch_prefix><slug>
                     none  -> temp branch <pending_prefix><random>
-  cs name           If on a <pending_prefix>* branch, have Claude name it from the diff.
+  cs name [slug]    Rename a <pending_prefix>* branch to <branch_prefix><slug>.
+                    slug given -> used directly (in-session Claude passes its context here).
+                    no slug     -> headless Claude derives one from the diff.
   cs setup          Install shell shim, PreToolUse hook, and config.
   cs config-get KEY  Print a resolved config value (used internally by the shim).
   cs help           This message.
