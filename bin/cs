@@ -72,7 +72,8 @@ cmd_new() {
   mkdir -p "$wtdir"
 
   echo "cs: creating worktree $branch -> $wt_path" >&2
-  git worktree add "$wt_path" -b "$branch" "origin/$base" >&2 \
+  # --no-track: a feature branch shouldn't track origin/master (misleading upstream + push risk).
+  git worktree add --no-track -b "$branch" "$wt_path" "origin/$base" >&2 \
     || die "git worktree add failed"
 
   # The only stdout: the shell shim reads this to cd into the worktree.
@@ -117,9 +118,10 @@ $diff"
   git branch -m "$cur" "$new" || die "git branch -m failed"
   echo "cs: renamed $cur -> $new" >&2
 
-  upstream="$(git for-each-ref --format='%(upstream:short)' "refs/heads/$new" 2>/dev/null || true)"
-  if [[ -n "$upstream" ]]; then
-    echo "cs: note: branch was already pushed as '$cur'. To fix the remote:" >&2
+  # "Was it pushed?" = does the OLD name exist on the remote? (A tracking ref to
+  # origin/master is not the same thing — checking upstream gave false positives.)
+  if git show-ref --verify --quiet "refs/remotes/origin/$cur"; then
+    echo "cs: note: '$cur' exists on origin. To clean up the remote:" >&2
     echo "     git push origin :$cur && git push -u origin $new" >&2
   fi
 }
